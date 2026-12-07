@@ -1,0 +1,8 @@
+open/
+*.ckpt
+outputs/diffusion/
+__pycache__/
+*.pyc
+wandb/
+*.csv
+*.mp4

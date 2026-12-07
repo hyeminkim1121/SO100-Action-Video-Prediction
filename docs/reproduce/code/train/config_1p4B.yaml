@@ -1,0 +1,293 @@
+# 1단계: DynamiCrafter_512의 1.4B 사전학습 UNet을 복구한 액션 조건 확산 모델.
+#
+# 베이스라인(inha_action_diffusion_11M.yaml)은 의도적으로 하한선이다:
+#   - model_channels 32 (원본 320의 1/10)  -> 11M UNet
+#   - only_reload_modules에 UNet이 없음    -> 1.4B 사전학습을 버리고 맨바닥부터 학습
+#   - add_act_time_emb 미설정(=False)      -> time_embed 출력이 절반이 되어 애초에 로드 불가
+# 그 결과 뭉개진 영상 -> 리더보드 0.517 (아무것도 안 한 정지 영상 0.303보다 나쁨).
+#
+# 이 config의 unet_config는 backbone.ckpt 실물에서 역산 + 로드 시험으로 확정했다
+# (scripts/inspect_backbone2.py, scripts/try_load_unet.py):
+#   unexpected 0 / missing(비액션) 0 / shape불일치 0
+#   새로 생기는 것은 action_embed.{0,2}.{weight,bias} 와 null_action_emb 뿐.
+#
+# ⚠️ action_embed.2 는 반드시 zero-init 할 것 (scripts/ 의 학습 진입점에서 처리).
+#    그래야 0스텝에 act_emb=0 -> emb=time_emb -> 순정 DynamiCrafter와 동일하게 출발한다.
+# ⚠️ backbone.ckpt에는 model_ema가 없다. use_ema를 켤 경우 로드 직후 EMA를 재초기화할 것.
+
+name: inha_action_diffusion_1p4B
+group: inha_action_diffusion_1p4B
+logdir: ../outputs/diffusion
+
+data:
+  target: ldwma.lightning.data_modules.lerobot_so100.SO100DataModule
+  params:
+    root: ../../data/train
+    remote: False
+    dataset_paths: auto
+    action_stats_path: ../../data/train/so100_action_statistics.json
+    normalize_actions: True
+    batch_size: 1 # TODO: 48GB VRAM에서 실측 후 상향 (베이스라인 값은 11M 기준)
+    num_workers: 8 # 학습 서버 16코어 기준 (베이스라인 2는 너무 낮음)
+    pin_memory: True
+    target_height: 320
+    target_width: 512
+    pad: True
+    camera_key: auto
+    traj_len: 16
+    val_fraction: 0.05
+    # split 셔플 시드. 원본 기본값도 0이지만, 재현성이 암묵적 기본값에 걸려 있으면 안 되므로 명시.
+    # 이 값이 바뀌면 train/val 경계가 통째로 바뀐다 (= 로컬 스코어 비교가 무의미해짐).
+    seed: 0
+    # ★★★ fs (모델이 보는 "프레임당 움직임 크기" 조건) ★★★
+    #   lerobot_so100.py:346  fps = int(self.override_fps or info["fps"])  -> 이 값을 덮어쓴다.
+    #   fps_condition_type: "fps" 이므로 batch["fps"] 가 그대로 모델의 fs 가 된다(ddpm3d.py:1285).
+    #
+    #   [원본] AVID(rtx.py:84)는 RT1이 실제 3fps인데도 ★fps=24를 넘긴다★.
+    #          실제 fps가 아니라 DynamiCrafter의 prior에 맞춘 것이다.
+    #          데이콘이 이걸 "진짜 fps 쓰기"로 바꿨고(=6), 그게 학습을 망친다.
+    #
+    #   [이유] DynamiCrafter의 fps_embedding이 배운 의미:
+    #            fs=6  -> "6fps 웹영상"  -> ★프레임당 큰 움직임★
+    #            fs=24 -> "24fps 웹영상" -> ★프레임당 작은 움직임★
+    #          우리 데이터는 6fps이지만 프레임당 1.45도 = 거의 정지 -> 시각적으로 고fps에 가깝다.
+    #          fs=6을 주면 모델이 "크게 움직여야지" 하고 물체를 지어낸다(f5부터 붕괴, 육안 확인).
+    #
+    #   [실측] 학습 전 스윕(train 6클립, DINO+Video 합):
+    #            fs=6  0.4386   <- 데이콘 기본값. 붕괴.
+    #            fs=24 0.3463   <- ★AVID 원본★. 21% 개선.
+    #            fs=32 0.3391 / fs=48 0.3379  <- 24와의 차이는 노이즈 바닥(~0.03) 안. 구분 불가.
+    #          -> 24를 쓴다 (AVID와 동일. 임의로 벗어날 근거 없음).
+    #
+    #   ⚠️ 추론도 반드시 같은 값이어야 한다. infer/run_infer.py 의 IC_TRAIN_FS(기본 24)와 짝.
+    #      generate_baseline_videos.py 의 load_defaults 는 fps=6을 하드코딩하므로 래퍼가 덮어쓴다.
+    fps: 24
+    downsample: 1
+    use_language: False
+
+model:
+  pretrained_checkpoint: ../checkpoints/backbone.ckpt
+  # ★ 베이스라인과의 결정적 차이: model.diffusion_model 추가 = 1.4B UNet 로드
+  only_reload_modules:
+    [
+      "first_stage_model",
+      "cond_stage_model",
+      "embedder",
+      "image_proj_model",
+      "model.diffusion_model",
+    ]
+  base_learning_rate: 1e-5 # 1.4B 파인튜닝: 11M 맨바닥 학습(1e-4)보다 낮게
+  scale_lr: False
+  target: lvdm.models.ddpm3d.LatentVisualDiffusion
+  params:
+    save_only_unet: True
+    # 250 -> 500. AVID 원본(dynamicrafter_512_action_finetune.yaml)이 500이다.
+    # 데이콘이 250으로 줄인 것을 그대로 물려받고 있었다. 무해하므로 원본에 맞춘다.
+    linear_warmup_steps: 500
+    rescale_betas_zero_snr: True
+    parameterization: "v"
+    linear_start: 0.00085
+    linear_end: 0.012
+    num_timesteps_cond: 1
+    log_every_t: 200
+    timesteps: 1000
+    first_stage_key: video
+    cond_stage_key: caption
+    cond_stage_trainable: False
+    image_proj_model_trainable: False
+    conditioning_key: hybrid
+    image_size: [40, 64] # 320/8 x 512/8
+    channels: 4
+    scale_by_std: False
+    scale_factor: 0.18215
+    use_ema: True # ⚠️ 로드 후 EMA 재초기화 필요 (backbone에 model_ema 없음)
+    uncond_prob: 0.05
+    uncond_type: "empty_seq"
+    rand_cond_frame: false
+    use_dynamic_rescale: true
+    base_scale: 0.7
+    fps_condition_type: "fps"
+    perframe_ae: True # 2D VAE = 시간압축 없음 -> 16프레임 <-> latent 16칸 1:1
+
+    unet_config:
+      target: lvdm.modules.networks.openaimodel3d.UNetModel
+      params:
+        # ── 액션 조건화 (우리가 추가하는 부분) ──
+        action_conditioned: True
+        # ★ 6 -> 12: [절대 관절각(6), delta = a_t - a_0 (6)]
+        #   측정: delta는 평균 0.3369 / 최대 3.998 로 절대각(±3σ+)보다 10배 좁고
+        #         캘리브레이션 불변이라 128개 데이터셋에 걸쳐 일관.
+        #         모델이 "이미지 속 팔이 몇 도인지"를 추론해 뺄 필요가 없어진다.
+        #   action_embed는 어차피 새로 학습하므로 비용 0.
+        #   ⚠️ scripts/dataset_patch.py 의 add_delta_channels 와 반드시 짝을 맞출 것.
+        action_dims: 12
+        add_act_time_emb: True # ★ 필수. False면 time_embed가 (640,1280)이 되어 로드 실패
+        # ★ 0.0 -> 0.1: 액션 드롭아웃을 켜야 null_action_emb가 학습된다.
+        #   그래야 추론에서 classifier-free action guidance를 쓸 수 있다:
+        #     eps = eps_null + s * (eps_action - eps_null)
+        #   ⚠️ 지금 켜지 않으면 나중에 재학습 없이는 절대 못 쓴다 (되돌릴 수 없는 결정).
+        #   비용 0. IRASim/FreeAction이 착취하는 바로 그 지점.
+        action_dropout_prob: 0.1
+        # ── 아래는 backbone.ckpt에서 역산한 원본 아키텍처 (변경 금지) ──
+        in_channels: 8 # 4(노이즈) + 4(첫 프레임 latent)
+        out_channels: 4
+        model_channels: 320 # 베이스라인 32 -> 원본 320
+        channel_mult: [1, 2, 4, 4] # 베이스라인 [1,2,3] -> 원본
+        num_res_blocks: 2
+        attention_resolutions: [4, 2, 1] # 베이스라인 [4,2] -> ds=1 누락이었음
+        num_head_channels: 64 # 베이스라인 16 -> 원본 64
+        use_scale_shift_norm: False # ★ 베이스라인 True -> 원본 False
+        #   (True면 emb_layers가 2x채널이 되어 44개 shape 불일치)
+        transformer_depth: 1
+        context_dim: 1024
+        use_linear: true
+        use_checkpoint: True # gradient checkpointing (48GB VRAM 대응)
+        temporal_conv: True
+        temporal_attention: True
+        temporal_selfatt_only: true
+        use_relative_position: false
+        use_causal_attention: False
+        temporal_length: 16
+        addition_attention: true # init_attn 존재
+        image_cross_attention: true # attn2.to_k_ip / to_v_ip 존재
+        image_cross_attention_scale_learnable: False # attn2.alpha 없음
+        fs_condition: true # ★ 베이스라인 false -> fps_embedding 존재하므로 true
+        default_fs: 10
+        dropout: 0.1
+
+    first_stage_config:
+      target: lvdm.models.autoencoder.AutoencoderKL
+      params:
+        embed_dim: 4
+        monitor: val/rec_loss
+        ddconfig:
+          double_z: True
+          z_channels: 4
+          resolution: 256
+          in_channels: 3
+          out_ch: 3
+          ch: 128
+          ch_mult: [1, 2, 4, 4]
+          num_res_blocks: 2
+          attn_resolutions: []
+          dropout: 0.0
+        lossconfig:
+          target: torch.nn.Identity
+
+    cond_stage_config:
+      target: lvdm.modules.encoders.condition.FrozenOpenCLIPEmbedder
+      params:
+        freeze: true
+        layer: "penultimate"
+
+    img_cond_stage_config:
+      target: lvdm.modules.encoders.condition.FrozenOpenCLIPImageEmbedderV2
+      params:
+        freeze: true
+
+    image_proj_stage_config:
+      target: lvdm.modules.encoders.resampler.Resampler
+      params:
+        dim: 1024
+        depth: 4
+        dim_head: 64
+        heads: 12
+        num_queries: 16
+        embedding_dim: 1280
+        output_dim: 1024
+        ff_mult: 4
+        video_length: 16
+
+lightning:
+  # 16(fp16) -> bf16.  이유:
+  #  · Blackwell(sm_120)은 bf16 네이티브. loss scaling 불필요 -> GradScaler 관련 불안정 없음.
+  #  · 비디오 확산은 fp16에서 NaN이 잘 난다 (동적 범위 부족). bf16은 fp32와 지수부가 같아 안전.
+  #  · 속도는 거의 동일.
+  precision: bf16
+  trainer:
+    strategy: ddp
+    accelerator: "gpu"
+    limit_train_batches: 1.0
+    # ★ validation을 끈다. 이유 (ddpm3d.py:867 validation_step):
+    #     with self.ema_scope():   -> LitEma.store()가 현재 파라미터를 통째로 백업(+5.6GB)
+    #   현재 VRAM 44.9/48GB (헤드룸 3.1GB) -> val이 도는 순간 확정 OOM.
+    #   그리고 우리는 PL의 val loss가 아니라 로컬 스코어러(DINO+Video+Action)로
+    #   체크포인트를 평가하므로 val loss 자체가 불필요하다.
+    limit_val_batches: 0
+    check_val_every_n_epoch: 1000000
+    num_sanity_val_steps: 0
+    num_nodes: 1
+    # ★ 베이스라인 True -> False.
+    #   run_train.py 의 enforce_determinism() 이 cudnn.benchmark=False 로 꺼도
+    #   그 뒤에 만들어지는 Trainer(benchmark=True) 가 조용히 True 로 되살린다(실측 확인).
+    #   -> 로그에는 "benchmark=False" 라고 찍히는데 실제로는 True 인 상태였다.
+    #   우리 입력 shape 은 항상 고정((1,3,16,320,512))이라 autotuner 이득이 크지 않고,
+    #   코드가 자기가 하는 일에 대해 거짓말하는 쪽이 훨씬 비싸다.
+    benchmark: False
+    accumulate_grad_batches: 2
+    max_steps: 100000
+    # ⚠️ max_steps 는 "옵티마이저 스텝" 이다. accumulate_grad_batches: 2 이므로
+    #    실제로 도는 배치는 100,000 x 2 = 200,000 개다.
+    #    (이전 주석의 "100k step ≈ 1.5~2일" 은 이 x2 를 빠뜨린 계산이었다)
+    #       200,000 배치 x 1.02 초 = 약 57시간 = 2.4일
+    #    max_time 은 폭주 방지용 상한일 뿐이며, 정상 런을 자르면 안 된다.
+    #    3일(=72h)로 두면 스텝시간이 1.30초만 돼도 런이 잘린다(여유 27%뿐) -> 4일로 둔다.
+    # 규정(PRO 6000에서 4일) 대비: 우리 PRO 5000 은 약 0.6배이므로
+    #    57시간(PRO 5000) ≈ 34시간(PRO 6000 환산) -> 규정의 1/3. 안전.
+    max_time: "04:00:00:00"
+    log_every_n_steps: 10
+    gradient_clip_algorithm: "norm"
+    gradient_clip_val: 1.0
+    logger:
+      target: pytorch_lightning.loggers.CSVLogger
+      params:
+        save_dir: ../outputs/logs/
+        name: inha_action_diffusion_1p4B
+  callbacks:
+    # ── ① 선택용: 가볍고(weights+EMA만) 여러 시점을 남긴다 ────────────
+    #    로컬 스코어러로 "몇 스텝짜리가 제일 좋은가"를 비교하려면 여러 개가 필요.
+    # ⚠️ 베이스라인 값(every_n_train_steps: 500, save_top_k: -1)을 그대로 쓰면 안 된다.
+    #    11M(84MB)에선 200개 x 84MB = 17GB였지만, 1.4B는 1개가 ~11.2GB
+    #    (on_save_checkpoint가 model + model_ema 를 둘 다 저장 -> 1.4B x 2 x 4B)
+    #    -> 200개면 2.2TB -> 디스크 사망.
+    # ⚠️ save_top_k는 monitor 없이는 -1/0/1만 허용 (PL 제약).
+    #    -> 개수는 '저장 주기'로 통제한다. 20000스텝마다 = 5개 x 11.2GB = 56GB.
+    model_checkpoint:
+      target: pytorch_lightning.callbacks.ModelCheckpoint
+      params:
+        filename: "{epoch}-{step}"
+        save_weights_only: True
+        # 20000 -> 10000. val 을 껐으므로 학습 중에는 점수 신호가 전혀 없고,
+        # 사전학습 모델을 좁은 과제에 파인튜닝하면 일찍 정점 찍고 무너지는 일이 흔하다.
+        # 20k(11시간) 간격이면 정점을 통째로 놓칠 수 있다 -> 10개 지점으로 해상도 2배.
+        # 비용: 10 x 11.5GB = 115GB (+resume 23GB = 138GB / 여유 204GB). 저장 16초 x 10회.
+        # ⚠️ 아래 resume_checkpoint 의 5000 과 반드시 달라야 한다 (state_key 충돌 -> 즉사).
+        every_n_train_steps: 10000
+        save_top_k: -1
+        save_last: False # last는 아래 resume 콜백이 담당
+    # ── ② 복구용: 무겁지만(옵티마이저 포함) 1개만 rolling ──────────────
+    #    save_weights_only:True 만 있으면 옵티마이저 상태/스텝이 없어 resume이 불가능하다.
+    #    57시간짜리 런이 50시간째 죽으면 처음부터 -> 그걸 막는 보험.
+    #    크기: weights 5.6 + EMA 5.6 + AdamW(m,v) 11.2 ≈ 22.4GB (1개만 유지)
+    resume_checkpoint:
+      target: pytorch_lightning.callbacks.ModelCheckpoint
+      params:
+        # ⚠️ get_trainer_callbacks는 'model_checkpoint' 키에만 dirpath를 기본 주입한다.
+        #    우리가 추가한 이 콜백은 dirpath를 못 받아 로거 폴더로 새므로 직접 지정한다.
+        #    (train_1p4B.py가 실행 시 절대경로로 덮어쓴다)
+        dirpath: "../outputs/diffusion/inha_action_diffusion_1p4B/checkpoints"
+        # ⚠️ filename에 {step}이 없으면 PL이 이름 충돌을 피하려 resume-v1, -v2... 를 만든다.
+        #    save_top_k:1 이 이전 걸 지우긴 하지만 파일명이 바뀌어 탐색이 깨진다.
+        #    -> auto_insert_metric_name=False + {step}으로 예측 가능한 이름을 만들고,
+        #       train_1p4B.py가 glob으로 최신을 찾는다.
+        filename: "resume-{step}"
+        auto_insert_metric_name: False
+        # ⚠️ 이 값은 위 model_checkpoint 의 every_n_train_steps 와 반드시 달라야 한다.
+        #    PL 의 ModelCheckpoint.state_key 는 (monitor, mode, every_n_train_steps, ...)
+        #    로 만들어지는데, 두 ModelCheckpoint 의 state_key 가 같으면
+        #    "Found more than one stateful callback of type ModelCheckpoint" 로 죽는다(실측).
+        #    20000 vs 5000 이라 지금은 안전하지만, 둘을 같은 값으로 바꾸면 즉시 터진다.
+        save_weights_only: False # ★ 옵티마이저/스텝/스케줄러 포함
+        every_n_train_steps: 5000 # 22GB 쓰기라 너무 잦으면 오버헤드 (34분마다 ≈ 3%)
+        save_top_k: 1 # 최신 1개만 유지
+        save_last: False

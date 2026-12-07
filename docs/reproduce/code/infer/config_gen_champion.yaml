@@ -1,0 +1,37 @@
+name: inha_gen_champion
+group: inha_gen_champion
+
+num_batches: 64
+
+# base 80k에서 perceptual+L_idm로 10k 파인튜닝한 resume 체크포인트 (EMA 1523키 보유)
+model_config_file: ../../../train/config_1p4B.yaml
+act_cond_unet_checkpoint: ../outputs/diffusion/inha_perconly_1p4B/checkpoints/epoch=0-step=5000.ckpt
+
+ddim_kwargs:
+  ddim_steps: 50
+  unconditional_guidance_scale: 1.0   # 표준 CFG 끔. 액션 증폭은 IC_ACTION_CFG=2.0(FreeAction)로.
+  timestep_spacing: uniform_trailing
+  guidance_rescale: 0.7
+  ddim_eta: 0.0
+  verbose: False
+
+data:
+  target: ldwma.lightning.data_modules.lerobot_so100.SO100DataModule
+  params:
+    root: ../../data/eval
+    remote: False
+    dataset_paths: auto
+    action_stats_path: ../../data/train/so100_action_statistics.json
+    normalize_actions: True
+    eval_all_episodes: True
+    batch_size: 1
+    num_workers: 4
+    pin_memory: True
+    target_height: 320
+    target_width: 512
+    pad: True
+    camera_key: observation.images.top
+    traj_len: 16
+    val_fraction: 0.05
+    downsample: 1
+    use_language: False
